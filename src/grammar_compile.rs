@@ -2808,4 +2808,206 @@ mod tests {
             assert!(!judge(&schema, &value.replace('1', "true")));
         });
     }
+
+    /// A nullable object spelled `anyOf [T, {"type": "null"}]` keeps
+    /// both branches through every public builder a structured-output
+    /// request goes through: unified and phase-split, Bare and Harmony,
+    /// thought allowed or not, the render pre-opening the thought or
+    /// not, and from a [`Prompt`](crate::Prompt) with thinking on or
+    /// off. Schemars' own `Option<T>` (`"type": ["object", "null"]`)
+    /// collapses to the object on purpose ([`effective_type`]), so
+    /// callers who need `null` writable spell the `anyOf`; this pins
+    /// that it is. Each compiled grammar is run, not just inspected.
+    #[test]
+    fn nullable_object_any_of_keeps_null_in_every_output_builder() {
+        use crate::output_config::{
+            compile_output_config, compile_prompt_output_config,
+            grammar_for_output_config, grammar_for_prompt,
+            CompiledOutputConfig, OutputConfigOptions, ResponseFraming,
+        };
+        use crate::{CompiledGrammar, Prompt, SamplingMode};
+        use misanthropic::prompt::output::OutputConfig;
+        use misanthropic::prompt::thinking::Thinking;
+        use std::num::NonZeroU32;
+
+        let schema = json!({"anyOf": [
+            {
+                "type": "object",
+                "properties": {"note": {"type": "string"}},
+                "required": ["note"],
+                "additionalProperties": false,
+            },
+            {"type": "null"},
+        ]});
+        let good = ["null", r#"{"note":"x"}"#];
+        let bad = [
+            r#"{"other":1}"#,
+            "{}",
+            r#"{"note":"x","other":1}"#,
+            r#"{"note":null}"#,
+            r#""null""#,
+            "nul",
+        ];
+
+        // The post-generation check agrees with the grammar.
+        for text in good {
+            assert_eq!(
+                crate::schema_check::check_text(&schema, text),
+                Ok(()),
+                "{text}"
+            );
+        }
+        for text in bad {
+            assert!(
+                crate::schema_check::check_text(&schema, text).is_err(),
+                "{text}"
+            );
+        }
+
+        fn runs(g: &CompiledGrammar, input: &str) -> bool {
+            let mut state = GrammarState::new(g.grammar.clone());
+            state.advance_bytes(input.as_bytes()).is_ok() && state.is_complete()
+        }
+        // What may precede the body, by where the grammar starts.
+        let prefixes = |opts: &OutputConfigOptions,
+                        pre_opened: bool,
+                        deferred: bool|
+         -> Vec<&'static str> {
+            match (opts.framing, deferred) {
+                // The deferred Bare body starts after `</think>`.
+                (ResponseFraming::Bare, true) => vec!["", "\n"],
+                (ResponseFraming::Bare, false) if pre_opened => {
+                    vec!["hm</think>", "hm</think>\n\n"]
+                }
+                (ResponseFraming::Bare, false) if opts.allow_thought => {
+                    vec!["", " ", "<think>hm</think>", "<think>hm</think>\n"]
+                }
+                (ResponseFraming::Bare, false) => vec!["", " "],
+                // Harmony grammars read the final's header (deferred:
+                // the trigger is fed).
+                (ResponseFraming::Harmony, _) => vec![
+                    "<|channel|>final<|message|>",
+                    if deferred || !opts.allow_thought {
+                        "<|channel|>final<|message|>"
+                    } else {
+                        "<|channel|>analysis<|message|>hm<|end|>\
+                         <|start|>assistant<|channel|>final<|message|>"
+                    },
+                ],
+            }
+        };
+        let check = |what: &str, g: &CompiledGrammar, prefixes: &[&str]| {
+            for prefix in prefixes {
+                for body in good {
+                    assert!(
+                        runs(g, &format!("{prefix}{body}")),
+                        "{what}: refused {prefix:?}{body}\n{}",
+                        g.source()
+                    );
+                }
+                for body in bad {
+                    assert!(
+                        !runs(g, &format!("{prefix}{body}")),
+                        "{what}: accepted {prefix:?}{body}\n{}",
+                        g.source()
+                    );
+                }
+            }
+        };
+        let single = |mode: SamplingMode| match mode {
+            SamplingMode::Grammar(g) => g,
+            other => panic!("not a grammar: {other:?}"),
+        };
+
+        let config = OutputConfig::json_schema(schema.clone());
+        let thinking = Prompt::default().json_schema(schema.clone()).thinking(
+            Thinking::Enabled {
+                budget_tokens: NonZeroU32::new(1024).unwrap(),
+                display: None,
+            },
+        );
+        let plain = Prompt::default().json_schema(schema.clone());
+        let mut kinds = (0, 0);
+        for framing in [ResponseFraming::Bare, ResponseFraming::Harmony] {
+            for allow_thought in [true, false] {
+                for phase_split in [true, false] {
+                    let opts = OutputConfigOptions {
+                        framing,
+                        allow_thought,
+                        phase_split,
+                        ..Default::default()
+                    };
+                    for pre_opened in [false, true] {
+                        let at = format!(
+                            "{framing:?} thought={allow_thought} \
+                             split={phase_split} pre_opened={pre_opened}"
+                        );
+                        let unified = prefixes(&opts, pre_opened, false);
+                        let g = grammar_for_output_config(
+                            &config, &opts, pre_opened,
+                        )
+                        .unwrap();
+                        check(
+                            &format!("grammar_for_output_config {at}"),
+                            &single(g),
+                            &unified,
+                        );
+                        let g =
+                            grammar_for_prompt(&thinking, &opts, pre_opened)
+                                .unwrap()
+                                .unwrap();
+                        check(
+                            &format!("grammar_for_prompt {at}"),
+                            &single(g),
+                            &unified,
+                        );
+                        let compiled = [
+                            (
+                                "compile_output_config",
+                                compile_output_config(
+                                    &config, &opts, pre_opened,
+                                )
+                                .unwrap(),
+                            ),
+                            (
+                                "compile_prompt_output_config thinking",
+                                compile_prompt_output_config(
+                                    &thinking, &opts, pre_opened,
+                                )
+                                .unwrap()
+                                .unwrap(),
+                            ),
+                            (
+                                "compile_prompt_output_config no thinking",
+                                compile_prompt_output_config(
+                                    &plain, &opts, pre_opened,
+                                )
+                                .unwrap()
+                                .unwrap(),
+                            ),
+                        ];
+                        for (name, c) in compiled {
+                            let what = format!("{name} {at}");
+                            match c {
+                                CompiledOutputConfig::Single(g) => {
+                                    kinds.0 += 1;
+                                    check(&what, &single(g), &unified)
+                                }
+                                CompiledOutputConfig::Deferred(d) => {
+                                    kinds.1 += 1;
+                                    check(
+                                        &what,
+                                        &d.grammar,
+                                        &prefixes(&opts, pre_opened, true),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Both shapes were exercised.
+        assert!(kinds.0 > 0 && kinds.1 > 0, "{kinds:?}");
+    }
 }
